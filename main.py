@@ -1,16 +1,16 @@
 """
-OpenAI 兼容节点（与仓库 test.py 用法对齐）：
-- `images`：`client.images.generate` / `images.edit`（同 test.py：先带 response_format=b64_json，失败再重试）
-  默认网关示例：https://codeagent.cloud/v1 + gpt-image-2
-- `chat_completions`：`/v1/chat/completions` 多模态（识图请换支持 vision 的模型，勿用 gpt-image-2）
+OpenAI 兼容节点（与仓库 test.py 用法对齐，HTTP 请求，不依赖 openai SDK）：
+- `images`：POST `/images/generations` / `/images/edits`（multipart）
+- `chat_completions`：POST `/chat/completions` 多模态 JSON
 
 输出：image、text、request、response（request 为等价 curl 预览，密钥占位；大图 base64 已截断）
-可选参考图：参考图1～参考图10（最多 10 张）；chat 多图入消息；images 编辑模式按序上传多图（依网关与模型能力）。
+可选参考图：参考图1～参考图10（最多 10 张）；chat 多图入消息；images 编辑模式按序上传多图。
 """
 
 import base64
 import io
 import json
+import mimetypes
 import os
 import random
 import shlex
@@ -18,19 +18,38 @@ import time
 import traceback
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
+import requests
 import torch
 from PIL import Image
-from openai import APIStatusError, OpenAI
 
 
 _RETRYABLE_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
-_MAX_TRANSIENT_RETRIES = 4
+# 含首次在内最多尝试次数；502/503 等立即重试，无等待
+_MAX_TRANSIENT_RETRIES = 3
 
 # 随机种：最多 16 位十进制（与 Comfy 界面长度一致）；勿用输入名 seed，以免前端自动挂「生成后控制」
 _SEED_INT_MAX = 10**16 - 1
+_DEBUG_PREFIX = "[Xin-OpenAI]"
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+def _log(message: str) -> None:
+    print(f"{_DEBUG_PREFIX} {time.strftime('%H:%M:%S')} {message}", flush=True)
+
+def _elapsed(start_ms: int) -> str:
+    return f"{(_now_ms() - start_ms) / 1000:.2f}s"
+
+def _mask_key(key: str) -> str:
+    k = (key or "").strip()
+    if not k:
+        return "<empty>"
+    if len(k) <= 10:
+        return "***"
+    return f"{k[:6]}...{k[-4:]}"
 
 _UI_API_MODE_TO_INTERNAL: Dict[str, str] = {
     "图像生成": "images",
@@ -44,24 +63,150 @@ def _coerce_api_mode(ui: str) -> str:
     return _UI_API_MODE_TO_INTERNAL.get((ui or "").strip(), "images")
 
 
-def _call_with_transient_retry(fn):
-    """网关/上游瞬时错误（502、503 等）时有限次退避重试。"""
+def _join_api(base_url: str, path: str) -> str:
+    return base_url.rstrip("/") + "/" + path.lstrip("/")
+
+
+def _auth_headers(api_key: str, json_body: bool = True) -> Dict[str, str]:
+    h = {"Authorization": f"Bearer {api_key}"}
+    if json_body:
+        h["Content-Type"] = "application/json"
+    return h
+
+
+def _parse_json_response(resp: requests.Response) -> Dict[str, Any]:
+    text = resp.text or ""
+    try:
+        data = resp.json() if text else {}
+    except json.JSONDecodeError:
+        if not resp.ok:
+            raise RuntimeError(f"HTTP {resp.status_code}: {text[:500]}")
+        raise RuntimeError(f"非 JSON 响应: {text[:300]}")
+    if not isinstance(data, dict):
+        data = {"raw": data}
+    if not resp.ok:
+        err = data.get("error")
+        msg = err.get("message") if isinstance(err, dict) else text[:500]
+        exc = RuntimeError(f"HTTP {resp.status_code}: {msg}")
+        setattr(exc, "status_code", resp.status_code)
+        raise exc
+    err = data.get("error")
+    if isinstance(err, dict):
+        em = err.get("message") or str(err)
+        raise RuntimeError(f"API error: {em}")
+    return data
+
+
+def _http_post_json(
+    base_url: str, api_key: str, path: str, payload: Dict[str, Any], timeout: int = 300
+) -> Dict[str, Any]:
+    url = _join_api(base_url, path)
+    resp = requests.post(
+        url,
+        headers=_auth_headers(api_key),
+        json=payload,
+        timeout=timeout,
+    )
+    return _parse_json_response(resp)
+
+
+def _http_post_images_edit(
+    base_url: str,
+    api_key: str,
+    fields: Dict[str, str],
+    png_blobs: List[Tuple[str, bytes]],
+    timeout: int = 300,
+) -> Dict[str, Any]:
+    url = _join_api(base_url, "images/edits")
+    if len(png_blobs) == 1:
+        name, raw = png_blobs[0]
+        mime = mimetypes.guess_type(name)[0] or "image/png"
+        files: Union[Dict[str, Any], List[Tuple[str, Any]]] = {
+            "image": (name, raw, mime),
+        }
+    else:
+        files = []
+        for name, raw in png_blobs:
+            mime = mimetypes.guess_type(name)[0] or "image/png"
+            files.append(("image[]", (name, raw, mime)))
+    resp = requests.post(
+        url,
+        headers=_auth_headers(api_key, json_body=False),
+        data=fields,
+        files=files,
+        timeout=timeout,
+    )
+    return _parse_json_response(resp)
+
+
+def _is_retryable_request_error(exc: BaseException) -> bool:
+    code = getattr(exc, "status_code", None)
+    if code in _RETRYABLE_HTTP_STATUS:
+        return True
+    if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+        return True
+    return False
+
+
+def _call_with_transient_retry(fn, label: str = "request"):
+    """502/503 等瞬时错误时最多重试 _MAX_TRANSIENT_RETRIES 次（含首次）。"""
+    total_started = _now_ms()
+    last_exc: Optional[BaseException] = None
     for attempt in range(_MAX_TRANSIENT_RETRIES):
+        attempt_started = _now_ms()
+        if attempt == 0:
+            _log(f"{label}: started (max {_MAX_TRANSIENT_RETRIES} attempts)")
+        else:
+            _log(f"{label}: retry {attempt + 1}/{_MAX_TRANSIENT_RETRIES}")
         try:
-            return fn()
-        except APIStatusError as e:
+            result = fn()
+            _log(
+                f"{label}: succeeded in {_elapsed(attempt_started)} "
+                f"(attempt {attempt + 1}/{_MAX_TRANSIENT_RETRIES}, total {_elapsed(total_started)})"
+            )
+            return result
+        except Exception as e:
+            last_exc = e
             code = getattr(e, "status_code", None)
-            if code not in _RETRYABLE_HTTP_STATUS:
-                raise
-            if attempt >= _MAX_TRANSIENT_RETRIES - 1:
-                raise
-            time.sleep(min(2**attempt, 30.0))
+            if _is_retryable_request_error(e) and attempt < _MAX_TRANSIENT_RETRIES - 1:
+                if code is not None:
+                    _log(
+                        f"{label}: HTTP status={code} after {_elapsed(attempt_started)}: {e}; "
+                        f"immediate retry ({attempt + 2}/{_MAX_TRANSIENT_RETRIES})"
+                    )
+                else:
+                    _log(
+                        f"{label}: {type(e).__name__} after {_elapsed(attempt_started)}: {e}; "
+                        f"immediate retry ({attempt + 2}/{_MAX_TRANSIENT_RETRIES})"
+                    )
+                continue
+            if code is not None:
+                _log(
+                    f"{label}: HTTP status={code} after {_elapsed(attempt_started)}: {e}; "
+                    f"no more retries (total {_elapsed(total_started)})"
+                )
+            else:
+                _log(
+                    f"{label}: failed after {_elapsed(attempt_started)}: {type(e).__name__}: {e}; "
+                    f"no more retries (total {_elapsed(total_started)})"
+                )
+            raise
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError(f"{label}: request failed without exception")
+
+
+def _should_retry_without_response_format(exc: BaseException) -> bool:
+    """只有明确是 response_format 不支持时，才发第二次无 response_format 请求。"""
+    msg = str(exc).lower()
+    return "response_format" in msg or "unknown parameter" in msg or "unsupported parameter" in msg
 
 
 def _normalize_base_url(url: str) -> str:
     """
-    Cherry 风格若只填域名（无路径），补 /v1，与 test.py 里 BASE_URL=https://xxx/v1 一致。
-    - api.openai.com、codeagent.cloud：裸域名 → .../v1
+    - api.openai.com：裸域名 → .../v1
+    - codeagent.cloud：裸域名 → .../v1；
+    测试确认 /v1/images/generations 和 /v1/images/edits 都可用
     其它带自定义路径的网关（Azure、/pricing 等）原样返回。
     """
     u = (url or "").strip().rstrip("/")
@@ -74,9 +219,7 @@ def _normalize_base_url(url: str) -> str:
     bare = path == "" or path == "/"
     if not bare:
         return u
-    if netloc == "api.openai.com" or netloc.endswith(
-        "codeagent.cloud"
-    ):
+    if netloc == "api.openai.com" or netloc.endswith("codeagent.cloud"):
         host = parsed.netloc or netloc
         return f"{scheme}://{host}/v1"
     return u
@@ -107,8 +250,10 @@ def _resolve_images_api_size(ui_choice: str) -> str:
 _UI_QUALITY_LABEL_TO_API: Dict[str, Optional[str]] = {
     "自动（auto）": None,
     "低（low）": "low",
+    "低（low，最快）": "low",
     "中（medium）": "medium",
     "高（high）": "high",
+    "高（high，最慢）": "high",
 }
 
 
@@ -172,18 +317,6 @@ def _response_to_raw_string(resp: Any) -> str:
         return resp
     if isinstance(resp, dict):
         return json.dumps(resp, ensure_ascii=False, indent=2)
-    model_dump_json = getattr(resp, "model_dump_json", None)
-    if callable(model_dump_json):
-        try:
-            return model_dump_json()
-        except TypeError:
-            pass
-    model_dump = getattr(resp, "model_dump", None)
-    if callable(model_dump):
-        try:
-            return json.dumps(model_dump(), ensure_ascii=False, indent=2)
-        except TypeError:
-            pass
     return str(resp)
 
 
@@ -221,7 +354,7 @@ def _extract_text_from_choice(choice: Any) -> str:
 
 
 def _extract_text_from_completion(response: Any) -> str:
-    """兼容网关返回 str / dict / SDK 对象（避免 .choices 报错）。"""
+    """兼容网关返回 str / dict。"""
     if response is None:
         return ""
     if isinstance(response, str):
@@ -247,9 +380,6 @@ def _extract_text_from_completion(response: Any) -> str:
                 return v
         raise RuntimeError(f"Unexpected API response (no choices): {response!r}")
 
-    choices = getattr(response, "choices", None)
-    if choices:
-        return _extract_text_from_choice(choices[0])
     return ""
 
 
@@ -266,35 +396,7 @@ def _ensure_images_dict(resp: Any) -> Dict[str, Any]:
         )
 
     if isinstance(resp, dict):
-        err = resp.get("error")
-        if isinstance(err, dict):
-            em = err.get("message") or str(err)
-            raise RuntimeError(f"API error: {em}")
         return resp
-
-    model_dump = getattr(resp, "model_dump", None)
-    if callable(model_dump):
-        try:
-            return model_dump()
-        except TypeError:
-            pass
-    data = getattr(resp, "data", None)
-    if data is not None:
-        rows: List[Dict[str, Any]] = []
-        for item in data:
-            if isinstance(item, dict):
-                rows.append(item)
-            elif hasattr(item, "model_dump"):
-                rows.append(item.model_dump())
-            else:
-                rows.append(
-                    {
-                        "b64_json": getattr(item, "b64_json", None),
-                        "url": getattr(item, "url", None),
-                        "revised_prompt": getattr(item, "revised_prompt", None),
-                    }
-                )
-        return {"data": rows}
 
     raise RuntimeError(f"Unexpected images API response type: {type(resp)!r}")
 
@@ -323,7 +425,7 @@ def _shorten_for_curl_preview(obj: Any, max_uri: int = 120) -> Any:
         if obj.startswith("data:image") and len(obj) > max_uri:
             return (
                 obj[:max_uri]
-                + f"...<省略 {len(obj) - max_uri} 字符，完整 payload 见 SDK 请求>"
+                + f"...<省略 {len(obj) - max_uri} 字符>"
             )
         return obj
     if isinstance(obj, dict):
@@ -358,7 +460,6 @@ def _curl_images_edit_hint(
     pr = shlex.quote(prompt or "")
     n = max(1, int(num_input_images))
     lines: List[str] = [
-        "# images/edits（multipart）；GPT 图模支持多图输入，SDK 会把多张图作为 image 序列上传：",
         "curl -sS \\",
         f"  {shlex.quote(full)} \\",
         '  -H "Authorization: Bearer <API_KEY>" \\',
@@ -397,7 +498,7 @@ class OpenAPIImage:
     - 模式为图像生成：官方 Images API（与其它兼容 `/v1/images/*` 的网关）
     - 模式为多模态对话：官方 Chat Completions（多模态图+文，与其它兼容 `/v1/chat/completions` 的网关）
     参考图使用可选槽 参考图1～参考图10（最多 10 张）；多模态对话多张图依次写入消息；
-    图像生成走 images.edit 时按顺序上传全部参考图（SDK：image 可为多文件序列）。
+    图像生成走 images.edit 时按顺序上传全部参考图（multipart，与 test.py 一致）。
     随机种支持 ComfyUI「生成后控制」（与 KSampler 相同，仅影响排队后的随机种数值，未传给 API）。
     """
 
@@ -474,12 +575,12 @@ class OpenAPIImage:
                 "参考图10": ("IMAGE",),
                 "质量": (
                     [
+                        "低（low，最快）",
                         "自动（auto）",
-                        "低（low）",
                         "中（medium）",
-                        "高（high）",
+                        "高（high，最慢）",
                     ],
-                    {"default": "自动（auto）"},
+                    {"default": "低（low，最快）"},
                 ),
             },
         }
@@ -570,22 +671,30 @@ class OpenAPIImage:
                 "# 未发送请求：模型为空。",
             )
 
-        client = OpenAI(base_url=url, api_key=key)
-
+        total_started = _now_ms()
+        _log(
+            "run started "
+            f"mode={api_mode} base_url={url} model={mid} "
+            f"size={size} quality={quality} refs={len(ref_images)} "
+            f"prompt_chars={len(prompt or '')} key={_mask_key(key)}"
+        )
         try:
             if api_mode == "chat_completions":
-                return self._run_chat(client, url, prompt, mid, ref_images)
-
-            return self._run_images(
-                client, url, prompt, mid, size, ref_images, quality
-            )
+                result = self._run_chat(url, key, prompt, mid, ref_images)
+            else:
+                result = self._run_images(
+                    url, key, prompt, mid, size, ref_images, quality
+                )
+            _log(f"run finished total={_elapsed(total_started)}")
+            return result
         except Exception as e:
+            _log(f"run failed total={_elapsed(total_started)}: {type(e).__name__}: {e}")
             return _failed_run_outputs(e, "")
 
     def _run_chat(
         self,
-        client: OpenAI,
         base_url: str,
+        api_key: str,
         prompt: str,
         model_id: str,
         ref_images: List[torch.Tensor],
@@ -617,12 +726,17 @@ class OpenAPIImage:
         req_preview = _curl_json_post(base_url, "chat/completions", payload)
 
         try:
-            resp = client.chat.completions.create(
-                model=model_id,
-                messages=[{"role": "user", "content": content}],
+            data = _call_with_transient_retry(
+                lambda: _http_post_json(
+                    base_url,
+                    api_key,
+                    "chat/completions",
+                    payload,
+                ),
+                label=f"chat.completions {_join_api(base_url, 'chat/completions')}",
             )
-            raw = _response_to_raw_string(resp)
-            text = _extract_text_from_completion(resp)
+            raw = _response_to_raw_string(data)
+            text = _extract_text_from_completion(data)
             out_img = _passthrough_or_blank(ref_images[0] if has_img else None)
             return (out_img, text, req_preview, raw)
         except Exception as e:
@@ -630,8 +744,8 @@ class OpenAPIImage:
 
     def _run_images(
         self,
-        client: OpenAI,
         base_url: str,
+        api_key: str,
         prompt: str,
         mid: str,
         size: str,
@@ -652,66 +766,96 @@ class OpenAPIImage:
         if api_q is not None:
             gen_kw["quality"] = api_q
 
+        _log(
+            f"images mode={'edit' if use_edit else 'generate'} normalized_size={api_size} "
+            f"api_quality={api_q or '<omitted>'} ref_count={len(ref_images)}"
+        )
+
         if use_edit:
             req_preview = _curl_images_edit_hint(
                 base_url, mid, prompt or "", api_size, len(ref_images)
             )
-            edit_blobs: List[io.BytesIO] = []
+            png_blobs: List[Tuple[str, bytes]] = []
             for idx, t in enumerate(ref_images):
+                encode_started = _now_ms()
                 png = _tensor_to_png_bytes(t)
-                bio = io.BytesIO(png)
-                bio.name = f"image{idx + 1}.png"
-                edit_blobs.append(bio)
-            edit_image_arg: Any = (
-                edit_blobs[0] if len(edit_blobs) == 1 else edit_blobs
-            )
-            edit_kw: Dict[str, Any] = {
+                _log(f"edit input image{idx + 1}: tensor_shape={tuple(t.shape)} png_bytes={len(png)} encoded_in={_elapsed(encode_started)}")
+                png_blobs.append((f"image{idx + 1}.png", png))
+            fields: Dict[str, str] = {
                 "model": mid,
-                "image": edit_image_arg,
                 "prompt": prompt or "",
-                "n": 1,
+                "n": "1",
                 "size": api_size,
             }
+            if api_q is not None:
+                fields["quality"] = api_q
             try:
-                resp = _call_with_transient_retry(
-                    lambda: client.images.edit(**edit_kw)
+                data = _call_with_transient_retry(
+                    lambda: _http_post_images_edit(
+                        base_url, api_key, fields, png_blobs
+                    ),
+                    label=f"images.edit {_join_api(base_url, 'images/edits')}",
                 )
-                raw = _response_to_raw_string(resp)
-                d = _ensure_images_dict(resp)
+                raw = _response_to_raw_string(data)
+                d = _ensure_images_dict(data)
+                _log(f"edit response parsed entries={len(d.get('data') or [])} raw_chars={len(raw or '')}")
                 b64, img_url, revised = _first_image_fields(d)
+                _log(f"edit response image source={'b64' if b64 else 'url' if img_url else 'none'} revised_chars={len(revised or '')}")
+                decode_started = _now_ms()
                 out_image = _decode_image_tensor(b64, img_url)
+                _log(f"edit image decoded shape={tuple(out_image.shape)} in {_elapsed(decode_started)}")
                 text_out = revised if revised else ""
                 return (out_image, text_out, req_preview, raw)
             except Exception as e:
                 return _failed_run_outputs(e, req_preview)
         else:
-            gen_try = dict(gen_kw)
-            gen_try["response_format"] = "b64_json"
-            body_try = _shorten_for_curl_preview(gen_try)
-            body_fallback = _shorten_for_curl_preview(dict(gen_kw))
-            req_preview = "\n\n".join(
-                [
-                    "# ① 与 SDK 一致：首次尝试带 response_format=b64_json",
-                    _curl_json_post(base_url, "images/generations", body_try),
-                    "# ② 若失败则第二次请求（无 response_format），与 test.py 相同",
-                    _curl_json_post(base_url, "images/generations", body_fallback),
-                ]
-            )
-            gen_kw_try = dict(gen_kw)
-            gen_kw_try["response_format"] = "b64_json"
+            # 快路径：gpt-image-2 兼容接口通常不支持/不需要 response_format。
+            # 旧逻辑会先发一次带 response_format 的请求，失败后再发第二次，等于多等一个失败请求。
+            prefer_no_response_format = "gpt-image" in (mid or "").lower()
+            if prefer_no_response_format:
+                req_preview = _curl_json_post(
+                    base_url, "images/generations", _shorten_for_curl_preview(dict(gen_kw))
+                )
+                request_variants = [dict(gen_kw)]
+            else:
+                gen_kw_try = dict(gen_kw)
+                gen_kw_try["response_format"] = "b64_json"
+                body_try = _shorten_for_curl_preview(gen_kw_try)
+                body_fallback = _shorten_for_curl_preview(dict(gen_kw))
+                req_preview = "\n\n".join(
+                    [
+                        "# ① 首次尝试带 response_format=b64_json",
+                        _curl_json_post(base_url, "images/generations", body_try),
+                        "# ② 仅当明确不支持 response_format 时，才第二次请求（无 response_format）",
+                        _curl_json_post(base_url, "images/generations", body_fallback),
+                    ]
+                )
+                request_variants = [gen_kw_try, dict(gen_kw)]
             try:
                 try:
-                    resp = _call_with_transient_retry(
-                        lambda: client.images.generate(**gen_kw_try)
+                    data = _call_with_transient_retry(
+                        lambda p=request_variants[0]: _http_post_json(
+                            base_url, api_key, "images/generations", p
+                        ),
+                        label=f"images.generate {_join_api(base_url, 'images/generations')}",
                     )
-                except Exception:
-                    resp = _call_with_transient_retry(
-                        lambda: client.images.generate(**gen_kw)
+                except Exception as first_exc:
+                    if len(request_variants) < 2 or not _should_retry_without_response_format(first_exc):
+                        raise
+                    data = _call_with_transient_retry(
+                        lambda p=request_variants[1]: _http_post_json(
+                            base_url, api_key, "images/generations", p
+                        ),
+                        label=f"images.generate fallback {_join_api(base_url, 'images/generations')}",
                     )
-                raw = _response_to_raw_string(resp)
-                d = _ensure_images_dict(resp)
+                raw = _response_to_raw_string(data)
+                d = _ensure_images_dict(data)
+                _log(f"generate response parsed entries={len(d.get('data') or [])} raw_chars={len(raw or '')}")
                 b64, img_url, revised = _first_image_fields(d)
+                _log(f"generate response image source={'b64' if b64 else 'url' if img_url else 'none'} revised_chars={len(revised or '')}")
+                decode_started = _now_ms()
                 out_image = _decode_image_tensor(b64, img_url)
+                _log(f"generate image decoded shape={tuple(out_image.shape)} in {_elapsed(decode_started)}")
                 text_out = revised if revised else ""
                 return (out_image, text_out, req_preview, raw)
             except Exception as e:

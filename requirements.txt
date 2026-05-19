@@ -1,4 +1,4 @@
 # 安装说明见 readme.md
-openai>=1.0.0
+requests>=2.28.0
 numpy>=1.19.0
 Pillow>=9.0.0
